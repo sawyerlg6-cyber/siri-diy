@@ -254,36 +254,44 @@ function buildSiriBody(answer, summary, continueUrl) {
   // Multiple authentication credentials）；原生接口用 x-goog-api-key 头才稳。
   // 故 Google 域名走原生 generateContent，其他服务商走 OpenAI 兼容。
   var isGemini = /generativelanguage\.googleapis\.com/i.test(base);
-  var payload, headers, postUrl;
-  if (isGemini) {
-    payload = {
-      systemInstruction: { parts: [{ text: system }] },
-      contents: req.messages.map(function (m) {
-        return { role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] };
-      }),
-      generationConfig: { maxOutputTokens: 2048 }
-    };
-    headers = { "Content-Type": "application/json", "User-Agent": "SiriDIY/1.0 (Shadowrocket)" };
-    if (key) headers["x-goog-api-key"] = key;
-    postUrl = "https://generativelanguage.googleapis.com/v1beta/models/" + encodeURIComponent(model) + ":generateContent";
-  } else {
-    payload = {
-      model: model,
-      stream: false,
-      max_tokens: 2048,
-      messages: [{ role: "system", content: system }].concat(req.messages)
-    };
-    headers = { "Content-Type": "application/json", "User-Agent": "SiriDIY/1.0 (Shadowrocket)" };
-    if (key) headers.Authorization = "Bearer " + key;
-    postUrl = base + "/chat/completions";
+  // 503 高负载 / 429 限速：同模型重试 2 次，仍失败切备用模型再试
+  // 备用 gemini-3.6-flash：3.5-flash 已弃用自动路由到它，免费层可用（2026-12 查）
+  var FALLBACK_MODEL = "gemini-3.6-flash";
+  function buildCall(m) {
+    var payload, headers = { "Content-Type": "application/json", "User-Agent": "SiriDIY/1.0 (Shadowrocket)" }, postUrl;
+    if (isGemini) {
+      payload = {
+        systemInstruction: { parts: [{ text: system }] },
+        contents: req.messages.map(function (mm) {
+          return { role: mm.role === "assistant" ? "model" : "user", parts: [{ text: mm.content }] };
+        }),
+        generationConfig: { maxOutputTokens: 2048 }
+      };
+      if (key) headers["x-goog-api-key"] = key;
+      postUrl = "https://generativelanguage.googleapis.com/v1beta/models/" + encodeURIComponent(m) + ":generateContent";
+    } else {
+      payload = { model: m, stream: false, max_tokens: 2048, messages: [{ role: "system", content: system }].concat(req.messages) };
+      if (key) headers.Authorization = "Bearer " + key;
+      postUrl = base + "/chat/completions";
+    }
+    return { url: postUrl, headers: headers, body: JSON.stringify(payload), timeout: timeout };
   }
-
+  function attempt(m, retriesLeft, fallbackUsed) {
   $httpClient.post(
-    { url: postUrl, headers: headers, body: JSON.stringify(payload), timeout: timeout },
+    buildCall(m),
     function (error, response, data) {
       try {
         if (error) { fail("请求失败\n模型：" + model + "\n原因：连不上接口（" + String(error).slice(0, 120) + "）\n提示：检查 RelayURL、代理规则是否放行该域名。"); return; }
         var status = response && (response.status || response.statusCode);
+        if ((status === 503 || status === 429) && !done) {
+          if (retriesLeft > 0) {
+            var delay = (3 - retriesLeft) * 1500;
+            if (typeof setTimeout === "function") setTimeout(function () { attempt(m, retriesLeft - 1, fallbackUsed); }, delay);
+            else attempt(m, retriesLeft - 1, fallbackUsed);
+            return;
+          }
+          if (isGemini && !fallbackUsed && m !== FALLBACK_MODEL) { attempt(FALLBACK_MODEL, 1, true); return; }
+        }
         // $httpClient 的 data 可能是字符串、已解析对象或 ArrayBuffer，统一成文本
         var raw = "";
         if (typeof data === "string") raw = data;
@@ -336,4 +344,6 @@ function buildSiriBody(answer, summary, continueUrl) {
       }
     }
   );
+  }
+  attempt(model, 2, false);
 })();
