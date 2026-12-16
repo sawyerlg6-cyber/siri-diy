@@ -204,8 +204,13 @@ function buildSiriBody(answer, summary, continueUrl) {
   var payload = {
     model: model,
     stream: false,
+    max_tokens: 2048,
     messages: [{ role: "system", content: system }].concat(req.messages)
   };
+  // Gemini Flash-Lite 默认带 thinking，思考 token 会吃掉输出预算导致 content 为空；
+  // OpenAI 兼容层支持 reasoning_effort，压到最低。其他服务商不认此字段时忽略即可，
+  // 但为保险只对 Google 域名发送。
+  if (/generativelanguage\.googleapis\.com/i.test(base)) payload.reasoning_effort = "low";
   var headers = { "Content-Type": "application/json", "User-Agent": "SiriDIY/1.0 (Shadowrocket)" };
   if (key) headers.Authorization = "Bearer " + key;
 
@@ -215,23 +220,41 @@ function buildSiriBody(answer, summary, continueUrl) {
       try {
         if (error) { fail("请求失败\n模型：" + model + "\n原因：连不上接口（" + String(error).slice(0, 120) + "）\n提示：检查 RelayURL、代理规则是否放行该域名。"); return; }
         var status = response && (response.status || response.statusCode);
+        // $httpClient 的 data 可能是字符串、已解析对象或 ArrayBuffer，统一成文本
+        var raw = "";
+        if (typeof data === "string") raw = data;
+        else if (data && typeof data === "object" && typeof data.byteLength !== "number") { try { raw = JSON.stringify(data); } catch (e) {} }
+        else if (data) { try { raw = String.fromCharCode.apply(null, new Uint8Array(data)); } catch (e) {} }
         var json = null;
-        try { json = JSON.parse(data); } catch (e) {}
-        if (!json) { fail("请求失败\n模型：" + model + "\n原因：接口返回的不是 JSON（HTTP " + status + "）。可能是地址不对或被防护拦了。"); return; }
+        try { json = JSON.parse(raw); } catch (e) {}
+        if (!json) { fail("请求失败\n模型：" + model + "\n原因：接口返回的不是 JSON（HTTP " + status + "）。\n响应片段：" + raw.slice(0, 200)); return; }
         if (json.error) {
           var msg = typeof json.error === "string" ? json.error : (json.error.message || JSON.stringify(json.error));
-          fail("请求失败\n模型：" + model + "\n原因：" + String(msg).slice(0, 200));
+          fail("请求失败\n模型：" + model + "\n原因：HTTP " + status + " " + String(msg).slice(0, 200));
           return;
         }
         var choice = (json.choices || [])[0] || {};
-        var content = (choice.message || {}).content;
-        var text = "";
-        if (typeof content === "string") text = content;
-        else if (Array.isArray(content)) {
-          text = content.map(function (p) { return (p && (p.text || "")) || ""; }).join("");
+        var message = choice.message || choice.delta || {};
+        function partText(c) {
+          if (typeof c === "string") return c;
+          if (Array.isArray(c)) return c.map(function (p) {
+            if (!p) return "";
+            if (typeof p === "string") return p;
+            return p.text || p.value || (p.type === "text" && p.content) || "";
+          }).join("");
+          return "";
         }
+        var text = partText(message.content) || partText(choice.text) || "";
+        // content 为空但有 reasoning_content 时不拿思考当回答，只在诊断里提示
+        var reasoning = partText(message.reasoning_content || message.reasoning);
         text = text.trim();
-        if (!text) { fail("请求失败\n模型：" + model + "\n原因：模型没有返回内容。"); return; }
+        if (!text) {
+          var diag = "请求失败\n模型：" + model + "\n原因：模型没有返回内容（HTTP " + status +
+            "，finish_reason=" + (choice.finish_reason || "无") +
+            (reasoning ? "，只有思考内容 " + reasoning.length + " 字" : "") + "）。" +
+            "\n响应片段：" + raw.slice(0, 200);
+          fail(diag); return;
+        }
         finishWithBody(buildSiriBody(text, req.summary, site));
       } catch (e) {
         fail("请求失败\n原因：脚本处理出错（" + String(e && e.message || e).slice(0, 120) + "）");
