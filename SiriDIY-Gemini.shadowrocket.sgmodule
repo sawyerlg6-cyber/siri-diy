@@ -4,8 +4,8 @@
 #!category = AI
 
 [Script]
-SiriDIY.request = type=http-request, pattern=^https:\/\/prod-yabuli\.qianwen\.com\/v1\/sessions\/responses(?:\?.*)?$, requires-body=true, max-size=4194304, timeout=120, script-path=https://raw.githubusercontent.com/sawyerlg6-cyber/siri-diy/d169be6e2603216035d1ebea07845988a4e9a6ca/siri-diy.js
-SiriDIY.panel = type=http-request, pattern=^https:\/\/prod-yabuli\.qianwen\.com\/siri-diy-panel(?:\?.*)?$, requires-body=true, max-size=65536, timeout=30, script-path=https://raw.githubusercontent.com/sawyerlg6-cyber/siri-diy/d169be6e2603216035d1ebea07845988a4e9a6ca/siri-diy.js
+SiriDIY.request = type=http-request, pattern=^https:\/\/prod-yabuli\.qianwen\.com\/v1\/sessions\/responses(?:\?.*)?$, requires-body=true, max-size=4194304, timeout=120, script-path=https://raw.githubusercontent.com/sawyerlg6-cyber/siri-diy/80c0287b43a11b69b77967267ba2b16f2e9a4d6d/siri-diy.js
+SiriDIY.panel = type=http-request, pattern=^https:\/\/prod-yabuli\.qianwen\.com\/siri-diy-panel(?:\?.*)?$, requires-body=true, max-size=65536, timeout=30, script-path=https://raw.githubusercontent.com/sawyerlg6-cyber/siri-diy/80c0287b43a11b69b77967267ba2b16f2e9a4d6d/siri-diy.js
 
 [MITM]
 hostname = %APPEND% prod-yabuli.qianwen.com
