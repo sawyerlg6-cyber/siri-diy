@@ -1,0 +1,10 @@
+#!name = Siri 换模型（最小 DIY 版 · Gemini 预填）
+#!desc = 只接管 Siri 文字问答，改调 Gemini Flash-Lite（免费层约500次/天，以你项目 AI Studio 显示为准）。导入前只剩一处要填：RelayKey 换成你刚拿到的 Gemini Key。填了 Key 的模块文件不要分享、不要上传。
+#!author = gang 自用（协议依据 PG2047/siri-llm MIT 版）
+#!category = AI
+
+[Script]
+SiriDIY.request = type=http-request, pattern=^https:\/\/prod-yabuli\.qianwen\.com\/v1\/sessions\/responses(?:\?.*)?$, requires-body=true, max-size=4194304, timeout=120, script-path=https://raw.githubusercontent.com/sawyerlg6-cyber/siri-diy/0e4883bacb3bb0d97fb7bc9e8371e5f645f1a6cc/siri-diy.js, argument=RelayURL="https://generativelanguage.googleapis.com/v1beta/openai"&RelayKey="在这里填你的Gemini-Key"&RelayModel="gemini-3.5-flash-lite"&Timeout="60"&SystemPrompt=""
+
+[MITM]
+hostname = %APPEND% prod-yabuli.qianwen.com
