@@ -1,11 +1,11 @@
 #!name = Siri 换模型（自制版 · 面板填 Key）
-#!desc = 只接管 Siri 文字问答，改调 Gemini。Key 在面板填：Safari 打开 https://prod-yabuli.qianwen.com/siri-diy-panel
+#!desc = 问答/写作/识图/翻译改调 Gemini，画图与失败放行千问。Key 在面板填：Safari 打开 https://prod-yabuli.qianwen.com/siri-diy-panel
 #!author = gang 自用
 #!category = AI
 
 [Script]
-SiriDIY.request = type=http-request, pattern=^https:\/\/prod-yabuli\.qianwen\.com\/v1\/sessions\/responses(?:\?.*)?$, requires-body=true, max-size=16777216, timeout=120, script-path=https://raw.githubusercontent.com/sawyerlg6-cyber/siri-diy/8ff22540de99f885c65ddb78ab4fdd248620a724/siri-diy.js
-SiriDIY.panel = type=http-request, pattern=^https:\/\/prod-yabuli\.qianwen\.com\/siri-diy-panel(?:\?.*)?$, requires-body=true, max-size=65536, timeout=30, script-path=https://raw.githubusercontent.com/sawyerlg6-cyber/siri-diy/8ff22540de99f885c65ddb78ab4fdd248620a724/siri-diy.js
+SiriDIY.request = type=http-request, pattern=^https:\/\/prod-yabuli\.qianwen\.com\/v1\/sessions\/responses(?:\?.*)?$, requires-body=true, max-size=16777216, timeout=120, script-path=https://raw.githubusercontent.com/sawyerlg6-cyber/siri-diy/4bd3dea98ef9e2bc4c24228f965ae1944de5ee6c/siri-diy.js
+SiriDIY.panel = type=http-request, pattern=^https:\/\/prod-yabuli\.qianwen\.com\/siri-diy-panel(?:\?.*)?$, requires-body=true, max-size=65536, timeout=30, script-path=https://raw.githubusercontent.com/sawyerlg6-cyber/siri-diy/4bd3dea98ef9e2bc4c24228f965ae1944de5ee6c/siri-diy.js
 
 [MITM]
 hostname = %APPEND% prod-yabuli.qianwen.com
