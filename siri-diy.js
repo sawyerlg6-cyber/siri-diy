@@ -7,6 +7,7 @@
 
 var ARGS = {};
 (function parseArgs() {
+  if (typeof $argument === "object" && $argument) { for (var kk in $argument) ARGS[kk] = String($argument[kk]); return; }
   var raw = typeof $argument === "string" ? $argument : "";
   raw.split("&").forEach(function (pair) {
     var i = pair.indexOf("=");
@@ -70,26 +71,38 @@ function parseRequest() {
   // 只接管 Siri 对话；写作工具/视觉智能原样交给千问
   if (/^WritingTools\b/i.test(ua) || /^VisualIntelligence\b/i.test(ua)) return null;
   if (/^compose/i.test(group) || /visualintelligence/i.test(group)) return null;
-  var key = ((body.response_format || {}).json_schema || {}).content_property;
-  if (typeof key === "string" && key && key !== "content") return null;
 
   var messages = [];
   var input = Array.isArray(body.input) ? body.input : [];
   input.forEach(function (item) {
-    if (!item || item.type !== "message" || !item.message) return;
-    var role = item.message.role === "assistant" ? "assistant" : "user";
-    var content = item.message.content;
+    if (!item) return;
+    var msg = item.message || item;
+    if (!msg || (msg.role !== "user" && msg.role !== "assistant" && item.type !== "message")) return;
+    var role = msg.role === "assistant" ? "assistant" : "user";
+    var content = msg.content;
     var parts = typeof content === "string" ? [{ text: content }] : (Array.isArray(content) ? content : []);
     var texts = [];
     parts.forEach(function (p) {
       if (p && p.type === "image_url") texts.push("[图片：当前模型看不到图片内容]");
-      else if (p && typeof p.text === "string" && p.text.trim()) {
-        texts.push(role === "assistant" ? unwrapReply(p.text) : cleanSpeech(p.text));
+      else if (p && typeof (p.text || p.value) === "string" && (p.text || p.value).trim()) {
+        var tv = p.text || p.value;
+        texts.push(role === "assistant" ? unwrapReply(tv) : cleanSpeech(tv));
       }
     });
     var joined = texts.join("\n").trim();
     if (joined) messages.push({ role: role, content: joined });
   });
+  if (!messages.length) {
+    var found = [];
+    (function walk(o, depth) {
+      if (!o || depth > 6 || found.length > 4) return;
+      if (typeof o === "string") { if (o.trim().length > 1 && o.length < 2000) found.push(o.trim()); return; }
+      if (Array.isArray(o)) { o.forEach(function (x) { walk(x, depth + 1); }); return; }
+      if (typeof o === "object") { ["text", "value", "content", "input", "message", "prompt", "query"].forEach(function (k) { if (k in o) walk(o[k], depth + 1); }); }
+    })(body.input || body, 0);
+    var q = found.filter(function (t) { return !/^[a-z0-9_\-\.]+$/i.test(t); }).pop();
+    if (q) messages.push({ role: "user", content: cleanSpeech(q) });
+  }
   if (!messages.length) return null;
   var lastUser = "";
   for (var i = messages.length - 1; i >= 0; i--) {
@@ -159,7 +172,18 @@ function buildSiriBody(answer, summary, continueUrl) {
 (function main() {
   var req = null;
   try { req = parseRequest(); } catch (e) { req = null; }
-  if (!req) { finish({}); return; } // 不是 Siri 文字问答，原样放行
+  if (!req) {
+    var ua2 = "";
+    var hh = $request.headers || {};
+    for (var k2 in hh) if (k2.toLowerCase() === "user-agent") ua2 = String(hh[k2]);
+    if (/^Siri\b/i.test(ua2)) {
+      var keys = "";
+      try { keys = Object.keys(JSON.parse($request.body)).join(","); } catch (e) { keys = "body非JSON/为空 len=" + String($request.body || "").length; }
+      finishWithBody(buildSiriBody("SiriDIY诊断：脚本已拦截但没解析出问题，已阻止放行千问。UA=" + ua2.slice(0, 60) + "；body顶层字段：" + keys.slice(0, 200) + "。把这段发给 Muse。", "诊断", "https://m.qianwen.com/"));
+      return;
+    }
+    finish({}); return;
+  }
 
   var base = String(ARGS.RelayURL || "").trim().replace(/\/+$/, "").replace(/\/chat\/completions$/, "");
   var model = String(ARGS.RelayModel || "").trim();
