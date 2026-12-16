@@ -197,7 +197,8 @@ function buildSiriBody(answer, summary, continueUrl) {
 
   var base = String(ARGS.RelayURL || "").trim().replace(/\/+$/, "").replace(/\/chat\/completions$/, "");
   var model = String(ARGS.RelayModel || "").trim();
-  var key = String(ARGS.RelayKey || "").trim().replace(/^Bearer\s+/i, "");
+  // Key 本身无空格；小火箭表单式解码可能把 + 变空格，还原之
+  var key = String(ARGS.RelayKey || "").trim().replace(/^Bearer\s+/i, "").replace(/ /g, "+");
   var timeout = Math.min(110, Math.max(10, parseInt(ARGS.Timeout, 10) || 60));
   var site = (/^https?:\/\/[^/]+/i.exec(base) || ["https://m.qianwen.com"])[0] + "/";
 
@@ -211,21 +212,36 @@ function buildSiriBody(answer, summary, continueUrl) {
 
   var system = String(ARGS.SystemPrompt || "").trim();
   if (system === DEFAULTS.SystemPrompt) system += " 你是 Siri 背后的助手，用简体中文简洁、口语化地回答。回答会被朗读，避免 Markdown 表格和过长列表。";
-  var payload = {
-    model: model,
-    stream: false,
-    max_tokens: 2048,
-    messages: [{ role: "system", content: system }].concat(req.messages)
-  };
-  // Gemini Flash-Lite 默认带 thinking，思考 token 会吃掉输出预算导致 content 为空；
-  // OpenAI 兼容层支持 reasoning_effort，压到最低。其他服务商不认此字段时忽略即可，
-  // 但为保险只对 Google 域名发送。
-  if (/generativelanguage\.googleapis\.com/i.test(base)) payload.reasoning_effort = "low";
-  var headers = { "Content-Type": "application/json", "User-Agent": "SiriDIY/1.0 (Shadowrocket)" };
-  if (key) headers.Authorization = "Bearer " + key;
+  // Gemini 新格式 AQ. 授权 Key 在 OpenAI 兼容层用 Bearer 会被拒（400 valid API key /
+  // Multiple authentication credentials）；原生接口用 x-goog-api-key 头才稳。
+  // 故 Google 域名走原生 generateContent，其他服务商走 OpenAI 兼容。
+  var isGemini = /generativelanguage\.googleapis\.com/i.test(base);
+  var payload, headers, postUrl;
+  if (isGemini) {
+    payload = {
+      systemInstruction: { parts: [{ text: system }] },
+      contents: req.messages.map(function (m) {
+        return { role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] };
+      }),
+      generationConfig: { maxOutputTokens: 2048 }
+    };
+    headers = { "Content-Type": "application/json", "User-Agent": "SiriDIY/1.0 (Shadowrocket)" };
+    if (key) headers["x-goog-api-key"] = key;
+    postUrl = "https://generativelanguage.googleapis.com/v1beta/models/" + encodeURIComponent(model) + ":generateContent";
+  } else {
+    payload = {
+      model: model,
+      stream: false,
+      max_tokens: 2048,
+      messages: [{ role: "system", content: system }].concat(req.messages)
+    };
+    headers = { "Content-Type": "application/json", "User-Agent": "SiriDIY/1.0 (Shadowrocket)" };
+    if (key) headers.Authorization = "Bearer " + key;
+    postUrl = base + "/chat/completions";
+  }
 
   $httpClient.post(
-    { url: base + "/chat/completions", headers: headers, body: JSON.stringify(payload), timeout: timeout },
+    { url: postUrl, headers: headers, body: JSON.stringify(payload), timeout: timeout },
     function (error, response, data) {
       try {
         if (error) { fail("请求失败\n模型：" + model + "\n原因：连不上接口（" + String(error).slice(0, 120) + "）\n提示：检查 RelayURL、代理规则是否放行该域名。"); return; }
@@ -241,6 +257,17 @@ function buildSiriBody(answer, summary, continueUrl) {
         if (json.error) {
           var msg = typeof json.error === "string" ? json.error : (json.error.message || JSON.stringify(json.error));
           fail("请求失败\n模型：" + model + "\n原因：HTTP " + status + " " + String(msg).slice(0, 200));
+          return;
+        }
+        // 原生 Gemini 响应：candidates[0].content.parts[].text
+        if (isGemini && Array.isArray(json.candidates)) {
+          var cand = json.candidates[0] || {};
+          var gtext = ((cand.content || {}).parts || []).map(function (p) { return (p && p.text) || ""; }).join("").trim();
+          if (!gtext) {
+            fail("请求失败\n模型：" + model + "\n原因：模型没有返回内容（HTTP " + status + "，finishReason=" + (cand.finishReason || "无") + "）。\n响应片段：" + raw.slice(0, 200));
+            return;
+          }
+          finishWithBody(buildSiriBody(gtext, req.summary, site));
           return;
         }
         var choice = (json.choices || [])[0] || {};
