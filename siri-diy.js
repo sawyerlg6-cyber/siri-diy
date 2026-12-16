@@ -3,7 +3,8 @@
 // 再按千问的 SSE 格式把回答交回 Siri。写作工具/视觉智能/画图一律原样放行给千问。
 // 协议格式依据上游 PG2047/siri-llm（MIT，commit 0653f76）公开的抓包适配说明重写；
 // 本文件不含任何密钥、不自动更新、不向配置地址以外的任何地方发请求。
-// 参数（模块 argument）：RelayURL / RelayKey / RelayModel / Timeout / SystemPrompt
+// 参数（模块 argument）：只剩 RelayKey 一项；RelayURL/RelayModel/SystemPrompt/Timeout 内置默认值，
+// argument 里同名项仍可覆盖（兼容旧模块），但新模块不再传，避免小火箭编辑时整串解析坏。
 
 var ARGS = {};
 (function parseArgs() {
@@ -19,6 +20,15 @@ var ARGS = {};
     ARGS[k] = v;
   });
 })();
+
+// 内置默认值：argument 解析坏/只填 Key 时也能跑
+var DEFAULTS = {
+  RelayURL: "https://generativelanguage.googleapis.com/v1beta/openai",
+  RelayModel: "gemini-3.5-flash-lite",
+  SystemPrompt: "Start every answer with [Gemini].",
+  Timeout: "60"
+};
+for (var dk in DEFAULTS) if (!String(ARGS[dk] || "").trim()) ARGS[dk] = DEFAULTS[dk];
 
 var done = false;
 function finish(payload) {
@@ -194,13 +204,13 @@ function buildSiriBody(answer, summary, continueUrl) {
   function fail(text) { finishWithBody(buildSiriBody(text, req.summary, site)); }
 
   if (!/^https?:\/\/[^/\s]+/i.test(base) || !model) {
-    fail("还没配置好\n原因：RelayURL 或 RelayModel 没填。\n处理：在小火箭模块参数里补上接口地址（写到 /v1 为止）和模型名。");
+    fail("还没配置好\n原因：RelayURL 或 RelayModel 无效。\n处理：更新模块到最新版，只填 RelayKey 即可。");
     return;
   }
   if (/^https?:\/\/[^/]+$/i.test(base)) base += "/v1";
 
-  var system = String(ARGS.SystemPrompt || "").trim() ||
-    "你是 Siri 背后的助手，用简体中文简洁、口语化地回答。回答会被朗读，避免 Markdown 表格和过长列表。";
+  var system = String(ARGS.SystemPrompt || "").trim();
+  if (system === DEFAULTS.SystemPrompt) system += " 你是 Siri 背后的助手，用简体中文简洁、口语化地回答。回答会被朗读，避免 Markdown 表格和过长列表。";
   var payload = {
     model: model,
     stream: false,
