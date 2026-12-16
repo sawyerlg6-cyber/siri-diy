@@ -1,0 +1,217 @@
+// Siri 换模型 · 最小 DIY 版（Shadowrocket http-request 脚本）
+// 只做一件事：拦下 Siri 发往千问的文字问答请求，改调你自己的 OpenAI 兼容接口，
+// 再按千问的 SSE 格式把回答交回 Siri。写作工具/视觉智能/画图一律原样放行给千问。
+// 协议格式依据上游 PG2047/siri-llm（MIT，commit 0653f76）公开的抓包适配说明重写；
+// 本文件不含任何密钥、不自动更新、不向配置地址以外的任何地方发请求。
+// 参数（模块 argument）：RelayURL / RelayKey / RelayModel / Timeout / SystemPrompt
+
+var ARGS = {};
+(function parseArgs() {
+  var raw = typeof $argument === "string" ? $argument : "";
+  raw.split("&").forEach(function (pair) {
+    var i = pair.indexOf("=");
+    if (i < 0) return;
+    var k = pair.slice(0, i).trim();
+    var v = pair.slice(i + 1).trim();
+    if (v.length >= 2 && v[0] === '"' && v[v.length - 1] === '"') v = v.slice(1, -1);
+    try { v = decodeURIComponent(v); } catch (e) { /* 原样保留 */ }
+    ARGS[k] = v;
+  });
+})();
+
+var done = false;
+function finish(payload) {
+  if (done) return;
+  done = true;
+  $done(payload || {});
+}
+// Shadowrocket 已知坑：脚本读过 $request.body 后，$done({response}) 的正文会被
+// 换成请求正文。顶层再放一份 body 等于回答正文，小火箭顶替的正是这份。
+function finishWithBody(body) {
+  finish({
+    response: {
+      status: 200,
+      headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache" },
+      body: body
+    },
+    body: body
+  });
+}
+function notify(title, sub, msg) {
+  try { $notification.post(title, sub || "", msg || ""); } catch (e) {}
+}
+
+// ---------- 千问协议：请求解析 ----------
+function cleanSpeech(text) {
+  var t = text.replace(/^\s*(?:嘿|hey|hi)\s*siri[,，、\s]*/i, "").trim();
+  var names = "(?:通义千问|千问|Qwen)";
+  var verb = new RegExp("^(?:帮我|帮忙|麻烦|请|替我|给我|你)?(?:去|来)?(?:问问|问一下|问下|问|请教|询问|告诉|让|叫|请|用|找|跟|对)\\s*" + names + "(?:大模型)?(?:一下|下|吧|呀|啊)?[,，、:：\\s]*(?:帮我|给我|替我|来|去)?\\s*", "i");
+  var name = new RegExp("^" + names + "(?:大模型)?(?:[,，、:：]\\s*|(?:帮我|帮忙|给我|替我)\\s*[,，、:：]?\\s*)", "i");
+  var m = verb.exec(t) || name.exec(t);
+  var out = (m ? t.slice(m[0].length) : t).trim();
+  return out || t || text.trim();
+}
+function unwrapReply(text) {
+  if (text.trimStart().indexOf("{") !== 0) return text;
+  try {
+    var j = JSON.parse(text);
+    if (typeof j.content === "string" && (Array.isArray(j.suggestions) || typeof j.summary === "string")) return j.content;
+  } catch (e) {}
+  return text;
+}
+// 返回 {messages:[{role,content}], summary} 或 null（不是 Siri 文字问答 → 放行）
+function parseRequest() {
+  var body;
+  try { body = JSON.parse($request.body); } catch (e) { return null; }
+  var ua = "";
+  var headers = $request.headers || {};
+  for (var k in headers) if (k.toLowerCase() === "user-agent") ua = String(headers[k]);
+  var group = String((body.configuration || {}).response_configuration_group_id || "");
+  // 只接管 Siri 对话；写作工具/视觉智能原样交给千问
+  if (/^WritingTools\b/i.test(ua) || /^VisualIntelligence\b/i.test(ua)) return null;
+  if (/^compose/i.test(group) || /visualintelligence/i.test(group)) return null;
+  var key = ((body.response_format || {}).json_schema || {}).content_property;
+  if (typeof key === "string" && key && key !== "content") return null;
+
+  var messages = [];
+  var input = Array.isArray(body.input) ? body.input : [];
+  input.forEach(function (item) {
+    if (!item || item.type !== "message" || !item.message) return;
+    var role = item.message.role === "assistant" ? "assistant" : "user";
+    var content = item.message.content;
+    var parts = typeof content === "string" ? [{ text: content }] : (Array.isArray(content) ? content : []);
+    var texts = [];
+    parts.forEach(function (p) {
+      if (p && p.type === "image_url") texts.push("[图片：当前模型看不到图片内容]");
+      else if (p && typeof p.text === "string" && p.text.trim()) {
+        texts.push(role === "assistant" ? unwrapReply(p.text) : cleanSpeech(p.text));
+      }
+    });
+    var joined = texts.join("\n").trim();
+    if (joined) messages.push({ role: role, content: joined });
+  });
+  if (!messages.length) return null;
+  var lastUser = "";
+  for (var i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === "user") { lastUser = messages[i].content.split("\n")[0].trim(); break; }
+  }
+  var summary = Array.from(lastUser).slice(0, 20).join("") || "对话";
+  return { messages: messages, summary: summary };
+}
+
+// ---------- 千问协议：SSE 响应生成 ----------
+function hex(n) {
+  var s = "";
+  for (var i = 0; i < n; i++) s += "0123456789abcdef"[Math.floor(Math.random() * 16)];
+  return s;
+}
+function uuid() {
+  return hex(8) + "-" + hex(4) + "-4" + hex(3) + "-" + (8 + Math.floor(Math.random() * 4)).toString(16) + hex(3) + "-" + hex(12);
+}
+var E = {
+  sessionCreated: "session.created",
+  responseCreated: "session.response.created",
+  choiceAdded: "session.response.choices[].added",
+  itemAdded: "session.response.choices[].items[].added",
+  contentAdded: "session.response.choices[].items[].message.content[].added",
+  delta: "session.response.choices[].items[].message.content[].text.value.delta",
+  valueDone: "session.response.choices[].items[].message.content[].text.value.done",
+  contentDone: "session.response.choices[].items[].message.content[].done",
+  itemDone: "session.response.choices[].items[].done",
+  choiceCompleted: "session.response.choices[].completed",
+  choiceDone: "session.response.choices[].done",
+  responseDone: "session.response.done"
+};
+function frame(name, payload) {
+  var o = {}; o[name] = payload; o.type = name;
+  return "event: " + name + "\ndata: " + JSON.stringify(o) + "\n\n";
+}
+function buildSiriBody(answer, summary, continueUrl) {
+  var sessionId = "sess_" + uuid();
+  var responseId = "resp_" + uuid().replace(/-/g, "");
+  var choiceId = "choice_" + uuid();
+  var now = Math.floor(Date.now() / 1000);
+  var full = JSON.stringify({ content: answer, suggestions: ["", "", ""], summary: summary });
+  var textObj = { text: { annotations: [], value: full }, type: "text" };
+  var item = { type: "message", message: { role: "assistant", content: [textObj] } };
+  var completed = { output: [item], moderation: [], id: choiceId, continue_url: continueUrl, status: "completed" };
+  var out = "";
+  out += frame(E.sessionCreated, { expires_at: now + 600, expires_after: { seconds: 600, anchor: "last_active_at" }, last_active_at: now, created_at: now, id: sessionId, object: "session" });
+  out += frame(E.responseCreated, { notices: [], session_id: sessionId, created_at: now, model: "qwenapp-apple-tqa", id: responseId, choices: [], object: "session.response" });
+  out += frame(E.choiceAdded, { index: 0, choice: { output: [], id: choiceId, continue_url: continueUrl, status: "incomplete" } });
+  out += frame(E.itemAdded, { choice_index: 0, item: { type: "message", message: { role: "assistant", content: [] } }, index: 0 });
+  out += frame(E.contentAdded, { item_index: 0, choice_index: 0, index: 0, content: { text: { annotations: [], value: "" }, type: "text" } });
+  // delta 分片：拼起来是上面的 JSON 文本
+  var chars = Array.from(full);
+  for (var i = 0; i < chars.length; i += 40) {
+    out += frame(E.delta, { item_index: 0, choice_index: 0, content_index: 0, delta: chars.slice(i, i + 40).join("") });
+  }
+  out += frame(E.valueDone, { item_index: 0, choice_index: 0, content_index: 0, value: full });
+  out += frame(E.contentDone, { item_index: 0, choice_index: 0, index: 0, content: textObj });
+  out += frame(E.itemDone, { choice_index: 0, item: item, index: 0 });
+  out += frame(E.choiceCompleted, { index: 0, choice: completed });
+  out += frame(E.choiceDone, { index: 0, choice: completed });
+  out += frame(E.responseDone, { notices: [], session_id: sessionId, created_at: Math.floor(Date.now() / 1000), model: "qwenapp-apple-tqa", id: responseId, choices: [completed], object: "session.response" });
+  return out;
+}
+
+// ---------- 主流程 ----------
+(function main() {
+  var req = null;
+  try { req = parseRequest(); } catch (e) { req = null; }
+  if (!req) { finish({}); return; } // 不是 Siri 文字问答，原样放行
+
+  var base = String(ARGS.RelayURL || "").trim().replace(/\/+$/, "").replace(/\/chat\/completions$/, "");
+  var model = String(ARGS.RelayModel || "").trim();
+  var key = String(ARGS.RelayKey || "").trim().replace(/^Bearer\s+/i, "");
+  var timeout = Math.min(110, Math.max(10, parseInt(ARGS.Timeout, 10) || 60));
+  var site = (/^https?:\/\/[^/]+/i.exec(base) || ["https://m.qianwen.com"])[0] + "/";
+
+  function fail(text) { finishWithBody(buildSiriBody(text, req.summary, site)); }
+
+  if (!/^https?:\/\/[^/\s]+/i.test(base) || !model) {
+    fail("还没配置好\n原因：RelayURL 或 RelayModel 没填。\n处理：在小火箭模块参数里补上接口地址（写到 /v1 为止）和模型名。");
+    return;
+  }
+  if (/^https?:\/\/[^/]+$/i.test(base)) base += "/v1";
+
+  var system = String(ARGS.SystemPrompt || "").trim() ||
+    "你是 Siri 背后的助手，用简体中文简洁、口语化地回答。回答会被朗读，避免 Markdown 表格和过长列表。";
+  var payload = {
+    model: model,
+    stream: false,
+    messages: [{ role: "system", content: system }].concat(req.messages)
+  };
+  var headers = { "Content-Type": "application/json", "User-Agent": "SiriDIY/1.0 (Shadowrocket)" };
+  if (key) headers.Authorization = "Bearer " + key;
+
+  $httpClient.post(
+    { url: base + "/chat/completions", headers: headers, body: JSON.stringify(payload), timeout: timeout },
+    function (error, response, data) {
+      try {
+        if (error) { fail("请求失败\n模型：" + model + "\n原因：连不上接口（" + String(error).slice(0, 120) + "）\n提示：检查 RelayURL、代理规则是否放行该域名。"); return; }
+        var status = response && (response.status || response.statusCode);
+        var json = null;
+        try { json = JSON.parse(data); } catch (e) {}
+        if (!json) { fail("请求失败\n模型：" + model + "\n原因：接口返回的不是 JSON（HTTP " + status + "）。可能是地址不对或被防护拦了。"); return; }
+        if (json.error) {
+          var msg = typeof json.error === "string" ? json.error : (json.error.message || JSON.stringify(json.error));
+          fail("请求失败\n模型：" + model + "\n原因：" + String(msg).slice(0, 200));
+          return;
+        }
+        var choice = (json.choices || [])[0] || {};
+        var content = (choice.message || {}).content;
+        var text = "";
+        if (typeof content === "string") text = content;
+        else if (Array.isArray(content)) {
+          text = content.map(function (p) { return (p && (p.text || "")) || ""; }).join("");
+        }
+        text = text.trim();
+        if (!text) { fail("请求失败\n模型：" + model + "\n原因：模型没有返回内容。"); return; }
+        finishWithBody(buildSiriBody(text, req.summary, site));
+      } catch (e) {
+        fail("请求失败\n原因：脚本处理出错（" + String(e && e.message || e).slice(0, 120) + "）");
+      }
+    }
+  );
+})();
