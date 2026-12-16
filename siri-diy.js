@@ -1,6 +1,6 @@
 // Siri 换模型 · 最小 DIY 版（Shadowrocket http-request 脚本）
 // 只做一件事：拦下 Siri 发往千问的文字问答请求，改调你自己的 OpenAI 兼容接口，
-// 再按千问的 SSE 格式把回答交回 Siri。写作工具/视觉智能/画图一律原样放行给千问。
+// 再按千问的 SSE 格式把回答交回 Siri。写作工具/画图放行千问；视觉智能「询问」改调 Gemini 多模态（搜索走百度不拦）。
 // 协议格式依据上游 PG2047/siri-llm（MIT，commit 0653f76）公开的抓包适配说明重写；
 // 本文件不含任何密钥、不自动更新、不向配置地址以外的任何地方发请求。
 // 参数（模块 argument）：只剩 RelayKey 一项；RelayURL/RelayModel/SystemPrompt/Timeout 内置默认值，
@@ -115,6 +115,25 @@ function isImageIntent(t) {
   if (/\b(?:generate|create|make)\b.{0,40}\b(?:image|picture|photo|illustration|poster|wallpaper)\b/i.test(s)) return true;
   return false;
 }
+function extractImage(p) {
+  var cand = [];
+  (function collect(o, d) {
+    if (!o || d > 4) return;
+    if (typeof o === "string") { cand.push(o); return; }
+    if (Array.isArray(o)) { o.forEach(function (x) { collect(x, d + 1); }); return; }
+    if (typeof o === "object") ["url","data","base64","image_url","inline_data","inlineData","source","media_type","mime_type","mimeType"].forEach(function(k){ if(k in o) collect(o[k], d+1); });
+  })(p, 0);
+  var mime = "image/jpeg";
+  cand.forEach(function(c){ if(/^image\//i.test(c)) mime=c; });
+  for (var i=0;i<cand.length;i++) {
+    var c=cand[i].trim();
+    var m=/^data:(image\/[a-z0-9.+-]+);base64,(.+)$/i.exec(c);
+    if (m) return { mimeType: m[1], data: m[2] };
+    if (/^https?:\/\//i.test(c)) return { url: c };
+    if (c.length > 200 && /^[A-Za-z0-9+/=\s]+$/.test(c)) return { mimeType: mime, data: c.replace(/\s/g,"") };
+  }
+  return null;
+}
 // 返回 {messages:[{role,content}], summary}、{passthrough:true}（画图 → 放行千问）
 // 或 null（不是 Siri 文字问答 → 放行）
 function parseRequest() {
@@ -124,9 +143,9 @@ function parseRequest() {
   var headers = $request.headers || {};
   for (var k in headers) if (k.toLowerCase() === "user-agent") ua = String(headers[k]);
   var group = String((body.configuration || {}).response_configuration_group_id || "");
-  // 只接管 Siri 对话；写作工具/视觉智能原样交给千问
-  if (/^WritingTools\b/i.test(ua) || /^VisualIntelligence\b/i.test(ua)) return null;
-  if (/^compose/i.test(group) || /visualintelligence/i.test(group)) return null;
+  var isVisual = /^VisualIntelligence\b/i.test(ua) || /visualintelligence/i.test(group);
+  // 写作工具原样交给千问；视觉智能「询问」接管（搜索走百度域名，不进这里）
+  if (/^WritingTools\b/i.test(ua) || /^compose/i.test(group)) return null;
 
   var messages = [];
   var input = Array.isArray(body.input) ? body.input : [];
@@ -137,16 +156,18 @@ function parseRequest() {
     var role = msg.role === "assistant" ? "assistant" : "user";
     var content = msg.content;
     var parts = typeof content === "string" ? [{ text: content }] : (Array.isArray(content) ? content : []);
-    var texts = [];
+    var texts = [], images = [];
     parts.forEach(function (p) {
-      if (p && p.type === "image_url") texts.push("[图片：当前模型看不到图片内容]");
+      if (p && (p.type === "image_url" || p.type === "input_image" || p.inline_data || p.inlineData || p.image)) {
+        var img = extractImage(p); if (img) images.push(img);
+      }
       else if (p && typeof (p.text || p.value) === "string" && (p.text || p.value).trim()) {
         var tv = p.text || p.value;
         texts.push(role === "assistant" ? unwrapReply(tv) : cleanSpeech(tv));
       }
     });
     var joined = texts.join("\n").trim();
-    if (joined) messages.push({ role: role, content: joined });
+    if (joined || images.length) messages.push({ role: role, content: joined, images: images });
   });
   if (!messages.length) {
     var found = [];
@@ -167,7 +188,10 @@ function parseRequest() {
   // 画图/改图意图原样放行给千问：免费 API 没有生图，截成文字问答只会 503 没图。
   // 只认祈使句式（画一只…/帮我生成一张…图/把这张图改成…），
   // 「画画技巧怎么学」「这幅画是谁画的」这类问答不放行，照常走文字模型。
-  if (isImageIntent(lastUser)) return { passthrough: true };
+  if (!isVisual && isImageIntent(lastUser)) return { passthrough: true };
+  var hasImage = messages.some(function(m){ return m.images && m.images.length; });
+  if (isVisual && !lastUser) { messages.push({ role:"user", content:"请描述这张图片，指出主要物体、文字和值得注意的细节。", images:[] }); lastUser="视觉识图"; }
+  if (isVisual && !hasImage) return null;
   var summary = Array.from(lastUser).slice(0, 20).join("") || "对话";
   return { messages: messages, summary: summary };
 }
@@ -286,7 +310,13 @@ function buildSiriBody(answer, summary, continueUrl) {
       payload = {
         systemInstruction: { parts: [{ text: system }] },
         contents: req.messages.map(function (mm) {
-          return { role: mm.role === "assistant" ? "model" : "user", parts: [{ text: mm.content }] };
+          var parts = [];
+          (mm.images || []).forEach(function (im) {
+            if (im.data) parts.push({ inlineData: { mimeType: im.mimeType || "image/jpeg", data: im.data } });
+            else if (im.url) parts.push({ fileData: { fileUri: im.url } });
+          });
+          if (mm.content) parts.push({ text: mm.content });
+          return { role: mm.role === "assistant" ? "model" : "user", parts: parts };
         }),
         generationConfig: { maxOutputTokens: 2048 }
       };
