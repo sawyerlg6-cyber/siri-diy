@@ -1,6 +1,6 @@
 // Siri 换模型 · 最小 DIY 版（Shadowrocket http-request 脚本）
-// 只做一件事：拦下 Siri 发往千问的文字问答请求，改调你自己的 OpenAI 兼容接口，
-// 再按千问的 SSE 格式把回答交回 Siri。写作工具/画图放行千问；视觉智能「询问」改调 Gemini 多模态（搜索走百度不拦）。
+// 接管免费 Gemini 能做的：Siri 问答/多轮/翻译、写作工具撰写改写、视觉智能「询问」识图。
+// 画图放行千问（生图无免费层）；解析不懂/模型全挂一律放行千问兜底。
 // 协议格式依据上游 PG2047/siri-llm（MIT，commit 0653f76）公开的抓包适配说明重写；
 // 本文件不含任何密钥、不自动更新、不向配置地址以外的任何地方发请求。
 // 参数（模块 argument）：只剩 RelayKey 一项；RelayURL/RelayModel/SystemPrompt/Timeout 内置默认值，
@@ -100,6 +100,7 @@ function unwrapReply(text) {
   try {
     var j = JSON.parse(text);
     if (typeof j.content === "string" && (Array.isArray(j.suggestions) || typeof j.summary === "string")) return j.content;
+    if (typeof j.body === "string" && Array.isArray(j.refinements)) return j.body;
   } catch (e) {}
   return text;
 }
@@ -144,8 +145,8 @@ function parseRequest() {
   for (var k in headers) if (k.toLowerCase() === "user-agent") ua = String(headers[k]);
   var group = String((body.configuration || {}).response_configuration_group_id || "");
   var isVisual = /^VisualIntelligence\b/i.test(ua) || /visualintelligence/i.test(group);
-  // 写作工具原样交给千问；视觉智能「询问」接管（搜索走百度域名，不进这里）
-  if (/^WritingTools\b/i.test(ua) || /^compose/i.test(group)) return null;
+  var contentProp = String((((body.response_format || {}).json_schema) || {}).content_property || "");
+  var isCompose = !isVisual && (/^WritingTools\b/i.test(ua) || /^compose/i.test(group) || (contentProp && contentProp !== "content"));
 
   var messages = [];
   var input = Array.isArray(body.input) ? body.input : [];
@@ -188,12 +189,12 @@ function parseRequest() {
   // 画图/改图意图原样放行给千问：免费 API 没有生图，截成文字问答只会 503 没图。
   // 只认祈使句式（画一只…/帮我生成一张…图/把这张图改成…），
   // 「画画技巧怎么学」「这幅画是谁画的」这类问答不放行，照常走文字模型。
-  if (!isVisual && isImageIntent(lastUser)) return { passthrough: true };
+  if (!isVisual && !isCompose && isImageIntent(lastUser)) return { passthrough: true };
   var hasImage = messages.some(function(m){ return m.images && m.images.length; });
   if (isVisual && !lastUser) { messages.push({ role:"user", content:"请描述这张图片，指出主要物体、文字和值得注意的细节。", images:[] }); lastUser="视觉识图"; }
   if (isVisual && !hasImage) return null;
   var summary = Array.from(lastUser).slice(0, 20).join("") || "对话";
-  return { messages: messages, summary: summary };
+  return { messages: messages, summary: summary, mode: isCompose ? "compose" : (isVisual ? "visual" : "chat"), contentProp: contentProp || (isCompose ? "body" : "content") };
 }
 
 // ---------- 千问协议：SSE 响应生成 ----------
@@ -223,12 +224,15 @@ function frame(name, payload) {
   var o = {}; o[name] = payload; o.type = name;
   return "event: " + name + "\ndata: " + JSON.stringify(o) + "\n\n";
 }
-function buildSiriBody(answer, summary, continueUrl) {
+function buildSiriBody(answer, summary, continueUrl, mode, contentProp) {
   var sessionId = "sess_" + uuid();
   var responseId = "resp_" + uuid().replace(/-/g, "");
   var choiceId = "choice_" + uuid();
   var now = Math.floor(Date.now() / 1000);
-  var full = JSON.stringify({ content: answer, suggestions: ["", "", ""], summary: summary });
+  var payloadObj = {};
+  if (mode === "compose") { payloadObj[contentProp || "body"] = answer; payloadObj.refinements = []; }
+  else { payloadObj.content = answer; payloadObj.suggestions = ["", "", ""]; payloadObj.summary = summary; }
+  var full = JSON.stringify(payloadObj);
   var textObj = { text: { annotations: [], value: full }, type: "text" };
   var item = { type: "message", message: { role: "assistant", content: [textObj] } };
   var completed = { output: [item], moderation: [], id: choiceId, continue_url: continueUrl, status: "completed" };
@@ -262,12 +266,7 @@ function buildSiriBody(answer, summary, continueUrl) {
     var ua2 = "";
     var hh = $request.headers || {};
     for (var k2 in hh) if (k2.toLowerCase() === "user-agent") ua2 = String(hh[k2]);
-    if (/^Siri\b/i.test(ua2)) {
-      var keys = "";
-      try { keys = Object.keys(JSON.parse($request.body)).join(","); } catch (e) { keys = "body非JSON/为空 len=" + String($request.body || "").length; }
-      finishWithBody(buildSiriBody("SiriDIY诊断：脚本已拦截但没解析出问题，已阻止放行千问。UA=" + ua2.slice(0, 60) + "；body顶层字段：" + keys.slice(0, 200) + "。把这段发给 Muse。", "诊断", "https://m.qianwen.com/"));
-      return;
-    }
+    // 解析不懂一律放行千问兜底，不挡路
     finish({}); return;
   }
 
@@ -275,14 +274,11 @@ function buildSiriBody(answer, summary, continueUrl) {
   var model = String(ARGS.RelayModel || "").trim();
   // Key 本身无空格；小火箭表单式解码可能把 + 变空格，还原之
   var key = (storedKey() || String(ARGS.RelayKey || "")).trim().replace(/^Bearer\s+/i, "").replace(/ /g, "+");
-  if (!key || key === "YOUR_GEMINI_KEY_HERE") {
-    finishWithBody(buildSiriBody("还没填 Key。Safari 打开 https://prod-yabuli.qianwen.com/siri-diy-panel 填 Gemini Key 保存，再问我。", req.summary, "https://m.qianwen.com/"));
-    return;
-  }
+  if (!key || key === "YOUR_GEMINI_KEY_HERE") { finish({}); return; }
   var timeout = Math.min(110, Math.max(10, parseInt(ARGS.Timeout, 10) || 60));
   var site = (/^https?:\/\/[^/]+/i.exec(base) || ["https://m.qianwen.com"])[0] + "/";
 
-  function fail(text) { finishWithBody(buildSiriBody(text, req.summary, site)); }
+  function fail(text) { notify("SiriDIY", "Gemini 没接住，已放行千问", String(text).slice(0, 120)); finish({}); }
 
   if (!/^https?:\/\/[^/\s]+/i.test(base) || !model) {
     fail("还没配置好\n原因：RelayURL 或 RelayModel 无效。\n处理：更新模块到最新版，只填 RelayKey 即可。");
@@ -291,7 +287,8 @@ function buildSiriBody(answer, summary, continueUrl) {
   if (/^https?:\/\/[^/]+$/i.test(base)) base += "/v1";
 
   var system = String(ARGS.SystemPrompt || "").trim();
-  if (system === DEFAULTS.SystemPrompt) system += " 你是 Siri 背后的助手，用简体中文简洁、口语化地回答。回答会被朗读，避免 Markdown 表格和过长列表。";
+  if (req.mode === "compose") system = "你是系统写作工具。只输出撰写/改写后的正文，不要解释、不要加标记、不要 Markdown 代码块。保持原文语言和语气要求。";
+  else if (system === DEFAULTS.SystemPrompt) system += " 你是 Siri 背后的助手，用简体中文简洁、口语化地回答。回答会被朗读，避免 Markdown 表格和过长列表。用户要求翻译时只给译文并可简短说明。";
   // Gemini 新格式 AQ. 授权 Key 在 OpenAI 兼容层用 Bearer 会被拒（400 valid API key /
   // Multiple authentication credentials）；原生接口用 x-goog-api-key 头才稳。
   // 故 Google 域名走原生 generateContent，其他服务商走 OpenAI 兼容。
@@ -375,7 +372,8 @@ function buildSiriBody(answer, summary, continueUrl) {
           }
           // 标明实际答题的模型，方便看链走到了哪一环
           gtext = gtext.replace(/^\[Gemini\]\s*/i, "") ;
-          finishWithBody(buildSiriBody("[Gemini · " + m.replace(/^gemini-/, "") + "] " + gtext, req.summary, site));
+          if (req.mode === "compose") finishWithBody(buildSiriBody(gtext, req.summary, site, "compose", req.contentProp));
+          else finishWithBody(buildSiriBody("[Gemini · " + m.replace(/^gemini-/, "") + "] " + gtext, req.summary, site));
           return;
         }
         var choice = (json.choices || [])[0] || {};
@@ -400,7 +398,7 @@ function buildSiriBody(answer, summary, continueUrl) {
             "\n响应片段：" + raw.slice(0, 200);
           fail(diag); return;
         }
-        finishWithBody(buildSiriBody(text, req.summary, site));
+        finishWithBody(buildSiriBody(req.mode === "compose" ? text.replace(/^\[Gemini[^\]]*\]\s*/i, "") : text, req.summary, site, req.mode, req.contentProp));
       } catch (e) {
         fail("请求失败\n原因：脚本处理出错（" + String(e && e.message || e).slice(0, 120) + "）");
       }
