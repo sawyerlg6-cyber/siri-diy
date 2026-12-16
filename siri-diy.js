@@ -103,7 +103,20 @@ function unwrapReply(text) {
   } catch (e) {}
   return text;
 }
-// 返回 {messages:[{role,content}], summary} 或 null（不是 Siri 文字问答 → 放行）
+function isImageIntent(t) {
+  var s = String(t || "").trim();
+  if (!s) return false;
+  var pre = "^(?:请|帮我|给我|麻烦你?|我想|想要|要|你)?\\s*";
+  if (new RegExp(pre + "画(?!画|面|质|风|家|展|廊|的|了)").test(s)) return true;
+  if (new RegExp(pre + "(?:生成|做|制作|来|整)(?:一|个|张|幅|些)[^。？?]{0,30}(?:图|画|照片|海报|壁纸|头像|表情包|插画|漫画)").test(s)) return true;
+  if (/^(?:把|将).{0,20}(?:这张|那张|图片|照片).{0,20}(?:改|换|变成|修|去掉|加上)/.test(s)) return true;
+  if (/^(?:改|修|编辑)(?:一下)?(?:这张|那张)?(?:图|照片)/.test(s)) return true;
+  if (/^draw\s+(?:a|an|me)\b/i.test(s)) return true;
+  if (/\b(?:generate|create|make)\b.{0,40}\b(?:image|picture|photo|illustration|poster|wallpaper)\b/i.test(s)) return true;
+  return false;
+}
+// 返回 {messages:[{role,content}], summary}、{passthrough:true}（画图 → 放行千问）
+// 或 null（不是 Siri 文字问答 → 放行）
 function parseRequest() {
   var body;
   try { body = JSON.parse($request.body); } catch (e) { return null; }
@@ -151,6 +164,10 @@ function parseRequest() {
   for (var i = messages.length - 1; i >= 0; i--) {
     if (messages[i].role === "user") { lastUser = messages[i].content.split("\n")[0].trim(); break; }
   }
+  // 画图/改图意图原样放行给千问：免费 API 没有生图，截成文字问答只会 503 没图。
+  // 只认祈使句式（画一只…/帮我生成一张…图/把这张图改成…），
+  // 「画画技巧怎么学」「这幅画是谁画的」这类问答不放行，照常走文字模型。
+  if (isImageIntent(lastUser)) return { passthrough: true };
   var summary = Array.from(lastUser).slice(0, 20).join("") || "对话";
   return { messages: messages, summary: summary };
 }
@@ -216,6 +233,7 @@ function buildSiriBody(answer, summary, continueUrl) {
   if (/\/siri-diy-panel(?:\?|$)/.test(String($request.url || ""))) { handlePanel(); return; }
   var req = null;
   try { req = parseRequest(); } catch (e) { req = null; }
+  if (req && req.passthrough) { finish({}); return; }
   if (!req) {
     var ua2 = "";
     var hh = $request.headers || {};
@@ -254,9 +272,14 @@ function buildSiriBody(answer, summary, continueUrl) {
   // Multiple authentication credentials）；原生接口用 x-goog-api-key 头才稳。
   // 故 Google 域名走原生 generateContent，其他服务商走 OpenAI 兼容。
   var isGemini = /generativelanguage\.googleapis\.com/i.test(base);
-  // 503 高负载 / 429 限速：同模型重试 2 次，仍失败切备用模型再试
-  // 备用 gemini-3.6-flash：3.5-flash 已弃用自动路由到它，免费层可用（2026-12 查）
-  var FALLBACK_MODEL = "gemini-3.6-flash";
+  // 免费层额度按「项目×模型」分别算，503 高负载也按模型分布：
+  // 实测数据里两个 Flash-Lite 回答量远高于 Flash（后者先思考、慢且常 503）。
+  // 故不死等一个模型：Lite 主力 → 另一个 Lite → Hydrogen → 3.6 Flash 兜底，
+  // 每个模型单独吃自己的免费额度，链越长一天能问的次数越多。
+  var MODEL_CHAIN = isGemini
+    ? [model, "gemini-3.1-flash-lite", "gemini-4-hydrogen", "gemini-3.6-flash"]
+        .filter(function (m, i, a) { return a.indexOf(m) === i; })
+    : [model];
   function buildCall(m) {
     var payload, headers = { "Content-Type": "application/json", "User-Agent": "SiriDIY/1.0 (Shadowrocket)" }, postUrl;
     if (isGemini) {
@@ -276,7 +299,8 @@ function buildSiriBody(answer, summary, continueUrl) {
     }
     return { url: postUrl, headers: headers, body: JSON.stringify(payload), timeout: timeout };
   }
-  function attempt(m, retriesLeft, fallbackUsed) {
+  function attempt(chainIdx, retriesLeft) {
+    var m = MODEL_CHAIN[chainIdx];
   $httpClient.post(
     buildCall(m),
     function (error, response, data) {
@@ -284,13 +308,19 @@ function buildSiriBody(answer, summary, continueUrl) {
         if (error) { fail("请求失败\n模型：" + model + "\n原因：连不上接口（" + String(error).slice(0, 120) + "）\n提示：检查 RelayURL、代理规则是否放行该域名。"); return; }
         var status = response && (response.status || response.statusCode);
         if ((status === 503 || status === 429) && !done) {
-          if (retriesLeft > 0) {
-            var delay = (3 - retriesLeft) * 1500;
-            if (typeof setTimeout === "function") setTimeout(function () { attempt(m, retriesLeft - 1, fallbackUsed); }, delay);
-            else attempt(m, retriesLeft - 1, fallbackUsed);
+          // 当日额度耗尽（PerDay）重试同模型没用，直接换下一个模型吃它的额度
+          var rawPeek = typeof data === "string" ? data : "";
+          var dayQuota = status === 429 && /PerDay|per day|daily/i.test(rawPeek);
+          if (!dayQuota && retriesLeft > 0) {
+            if (typeof setTimeout === "function") setTimeout(function () { attempt(chainIdx, retriesLeft - 1); }, 1500);
+            else attempt(chainIdx, retriesLeft - 1);
             return;
           }
-          if (isGemini && !fallbackUsed && m !== FALLBACK_MODEL) { attempt(FALLBACK_MODEL, 1, true); return; }
+          if (chainIdx + 1 < MODEL_CHAIN.length) { attempt(chainIdx + 1, 1); return; }
+          fail("请求失败\n试过的模型：" + MODEL_CHAIN.join(" → ") +
+            "\n原因：免费层全部高负载或当日额度用完（HTTP " + status + "）。" +
+            "\n处理：过一会儿再问；额度按模型分别算、太平洋时间午夜重置。想彻底不排队只能给 Gemini 开付费层。");
+          return;
         }
         // $httpClient 的 data 可能是字符串、已解析对象或 ArrayBuffer，统一成文本
         var raw = "";
@@ -313,7 +343,9 @@ function buildSiriBody(answer, summary, continueUrl) {
             fail("请求失败\n模型：" + model + "\n原因：模型没有返回内容（HTTP " + status + "，finishReason=" + (cand.finishReason || "无") + "）。\n响应片段：" + raw.slice(0, 200));
             return;
           }
-          finishWithBody(buildSiriBody(gtext, req.summary, site));
+          // 标明实际答题的模型，方便看链走到了哪一环
+          gtext = gtext.replace(/^\[Gemini\]\s*/i, "") ;
+          finishWithBody(buildSiriBody("[Gemini · " + m.replace(/^gemini-/, "") + "] " + gtext, req.summary, site));
           return;
         }
         var choice = (json.choices || [])[0] || {};
@@ -345,5 +377,5 @@ function buildSiriBody(answer, summary, continueUrl) {
     }
   );
   }
-  attempt(model, 2, false);
+  attempt(0, 1);
 })();
