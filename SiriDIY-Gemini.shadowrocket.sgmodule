@@ -4,7 +4,7 @@
 #!category = AI
 
 [Script]
-SiriDIY.request = type=http-request, pattern=^https:\/\/prod-yabuli\.qianwen\.com\/v1\/sessions\/responses(?:\?.*)?$, requires-body=true, max-size=4194304, timeout=120, script-path=https://raw.githubusercontent.com/sawyerlg6-cyber/siri-diy/0e4883bacb3bb0d97fb7bc9e8371e5f645f1a6cc/siri-diy.js, argument=RelayURL="https://generativelanguage.googleapis.com/v1beta/openai"&RelayKey="在这里填你的Gemini-Key"&RelayModel="gemini-3.5-flash-lite"&Timeout="60"&SystemPrompt=""
+SiriDIY.request = type=http-request, pattern=^https:\/\/prod-yabuli\.qianwen\.com\/v1\/sessions\/responses(?:\?.*)?$, requires-body=true, max-size=4194304, timeout=120, script-path=https://raw.githubusercontent.com/sawyerlg6-cyber/siri-diy/110595476a6bc8d7af77d9dc568cdb5a71db84e2/siri-diy.js, argument=RelayURL="https://generativelanguage.googleapis.com/v1beta/openai"&RelayKey="在这里填你的Gemini-Key"&RelayModel="gemini-3.5-flash-lite"&Timeout="60"&SystemPrompt=""
 
 [MITM]
 hostname = %APPEND% prod-yabuli.qianwen.com
