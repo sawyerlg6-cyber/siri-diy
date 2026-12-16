@@ -38,15 +38,48 @@ function finish(payload) {
 }
 // Shadowrocket 已知坑：脚本读过 $request.body 后，$done({response}) 的正文会被
 // 换成请求正文。顶层再放一份 body 等于回答正文，小火箭顶替的正是这份。
-function finishWithBody(body) {
+function utf8Bytes(s) {
+  var esc = unescape(encodeURIComponent(s)), arr = [];
+  for (var i = 0; i < esc.length; i++) arr.push(esc.charCodeAt(i));
+  return arr;
+}
+function finishWithBody(body, contentType) {
   finish({
     response: {
       status: 200,
-      headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache" },
+      headers: { "Content-Type": contentType || "text/event-stream; charset=utf-8", "Cache-Control": "no-cache" },
       body: body
     },
-    body: body
+    body: body,
+    bodyBytes: utf8Bytes(body)
   });
+}
+// 面板填的 Key 存小火箭持久化存储，优先于 argument，绕开参数串编辑易坏
+var STORE_KEY = "siri-diy.gemini-key";
+function storedKey() {
+  try { return String($persistentStore.read(STORE_KEY) || "").trim(); } catch (e) { return ""; }
+}
+function panelPage(msg) {
+  var has = storedKey() ? "已保存 Key（尾号 " + storedKey().slice(-4) + "）" : "还没保存 Key";
+  return "<!doctype html><html lang=zh><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>SiriDIY 面板</title></head>" +
+    "<body style='font-family:-apple-system;padding:24px;max-width:520px;margin:auto'>" +
+    "<h2>Siri 换模型面板</h2><p>" + has + "</p>" + (msg ? "<p style='color:green'>" + msg + "</p>" : "") +
+    "<form method=POST action='/siri-diy-panel'><label>Gemini API Key</label><br>" +
+    "<input name=key type=password autocomplete=off style='width:100%;padding:12px;margin:8px 0' placeholder='粘贴完整 Key'>" +
+    "<button style='width:100%;padding:12px'>保存</button></form>" +
+    "<p style='color:#888'>Key 只存本机小火箭，不上传。保存后问 Siri 生成型问题验证。</p></body></html>";
+}
+function handlePanel() {
+  var method = String($request.method || "GET").toUpperCase();
+  if (method === "POST") {
+    var body = String($request.body || "");
+    var m = /(?:^|&)key=([^&]*)/.exec(body);
+    var k = m ? decodeURIComponent(m[1].replace(/\+/g, " ")).trim() : "";
+    if (k) { try { $persistentStore.write(k, STORE_KEY); } catch (e) {} }
+    finishWithBody(panelPage(k ? "保存成功" : "没收到 Key"), "text/html; charset=utf-8");
+  } else {
+    finishWithBody(panelPage(""), "text/html; charset=utf-8");
+  }
 }
 function notify(title, sub, msg) {
   try { $notification.post(title, sub || "", msg || ""); } catch (e) {}
@@ -180,6 +213,7 @@ function buildSiriBody(answer, summary, continueUrl) {
 
 // ---------- 主流程 ----------
 (function main() {
+  if (/\/siri-diy-panel(?:\?|$)/.test(String($request.url || ""))) { handlePanel(); return; }
   var req = null;
   try { req = parseRequest(); } catch (e) { req = null; }
   if (!req) {
@@ -198,7 +232,11 @@ function buildSiriBody(answer, summary, continueUrl) {
   var base = String(ARGS.RelayURL || "").trim().replace(/\/+$/, "").replace(/\/chat\/completions$/, "");
   var model = String(ARGS.RelayModel || "").trim();
   // Key 本身无空格；小火箭表单式解码可能把 + 变空格，还原之
-  var key = String(ARGS.RelayKey || "").trim().replace(/^Bearer\s+/i, "").replace(/ /g, "+");
+  var key = (storedKey() || String(ARGS.RelayKey || "")).trim().replace(/^Bearer\s+/i, "").replace(/ /g, "+");
+  if (!key || key === "YOUR_GEMINI_KEY_HERE") {
+    finishWithBody(buildSiriBody("还没填 Key。Safari 打开 https://prod-yabuli.qianwen.com/siri-diy-panel 填 Gemini Key 保存，再问我。", req.summary, "https://m.qianwen.com/"));
+    return;
+  }
   var timeout = Math.min(110, Math.max(10, parseInt(ARGS.Timeout, 10) || 60));
   var site = (/^https?:\/\/[^/]+/i.exec(base) || ["https://m.qianwen.com"])[0] + "/";
 
