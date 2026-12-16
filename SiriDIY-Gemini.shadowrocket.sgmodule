@@ -4,7 +4,7 @@
 #!category = AI
 
 [Script]
-SiriDIY.request = type=http-request, pattern=^https:\/\/prod-yabuli\.qianwen\.com\/v1\/sessions\/responses(?:\?.*)?$, requires-body=true, max-size=4194304, timeout=120, script-path=https://raw.githubusercontent.com/sawyerlg6-cyber/siri-diy/79cf63d38d91e4fe82ea06ebb5ecd03c4212143f/siri-diy.js, argument=RelayKey="YOUR_GEMINI_KEY_HERE"
+SiriDIY.request = type=http-request, pattern=^https:\/\/prod-yabuli\.qianwen\.com\/v1\/sessions\/responses(?:\?.*)?$, requires-body=true, max-size=4194304, timeout=120, script-path=https://raw.githubusercontent.com/sawyerlg6-cyber/siri-diy/be52061531c4c243db1eed607cac2203c4915098/siri-diy.js, argument=RelayKey="YOUR_GEMINI_KEY_HERE"
 
 [MITM]
 hostname = %APPEND% prod-yabuli.qianwen.com
